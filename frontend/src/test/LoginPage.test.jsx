@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import LoginPage from '../pages/LoginPage';
 import * as useAuthModule from '../context/useAuth';
@@ -155,6 +155,52 @@ describe('LoginPage', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/waking up from idle mode \(cold start\)/i)).toBeTruthy();
+    });
+  });
+
+  it('shows connecting message during login and retry message when api:retry fires', async () => {
+    let resolveLogin;
+    mockLogin.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveLogin = resolve;
+      })
+    );
+
+    render(
+      <MemoryRouter>
+        <LoginPage />
+      </MemoryRouter>
+    );
+
+    fireEvent.change(screen.getByLabelText(/Username/i), { target: { value: 'demo_recruiter' } });
+    fireEvent.change(screen.getByLabelText(/^Password/i), { target: { value: 'DemoPass123!' } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign In/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Connecting to server\.\.\. This may take a moment while the backend wakes up\./i)
+      ).toBeTruthy();
+    });
+
+    // Simulate automatic retry event from apiClient while login promise is still pending
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('api:retry', {
+          detail: { url: '/api/auth/login', retryCount: 1, maxRetries: 1, delayMs: 1500 },
+        })
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Retrying automatically while the backend wakes up/i)).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: /Loading\.\.\./i }).disabled).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Finish login cleanly
+    resolveLogin({ token: 'jwt', tokenType: 'Bearer', user: { username: 'demo_recruiter', role: 'USER' } });
+    await waitFor(() => {
+      expect(mockLogin).toHaveBeenCalledTimes(1);
     });
   });
 });

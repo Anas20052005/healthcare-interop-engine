@@ -13,6 +13,7 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isWakingUp, setIsWakingUp] = useState(false);
+  const [isRetrying, setIsRetrying] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [demoNotice, setDemoNotice] = useState('');
   const [healthStatus, setHealthStatus] = useState(null); // null | 'checking' | 'UP' | 'DOWN'
@@ -23,7 +24,17 @@ export default function LoginPage() {
   const navigate = useNavigate();
 
   useEffect(() => {
+    const handleApiRetry = (event) => {
+      if (!isSubmittingRef.current) return;
+      const url = event.detail?.url || '';
+      if (url.includes('/api/auth/login')) {
+        setIsRetrying(true);
+      }
+    };
+
+    window.addEventListener('api:retry', handleApiRetry);
     return () => {
+      window.removeEventListener('api:retry', handleApiRetry);
       if (wakeUpTimerRef.current) {
         clearTimeout(wakeUpTimerRef.current);
       }
@@ -46,7 +57,7 @@ export default function LoginPage() {
     if (healthStatus === 'checking') return;
     setHealthStatus('checking');
     try {
-      const res = await apiClient.get('/api/health', { timeout: 8000 });
+      const res = await apiClient.get('/api/health', { timeout: 8000, skipRetry: true });
       if (res.data?.status === 'UP') {
         setHealthStatus('UP');
       } else {
@@ -77,8 +88,9 @@ export default function LoginPage() {
     isSubmittingRef.current = true;
     setIsLoading(true);
     setIsWakingUp(false);
+    setIsRetrying(false);
 
-    // If request takes longer than 4.5 seconds, cloud container is likely waking up
+    // Escalate status message if the request is still pending (cloud container waking up)
     wakeUpTimerRef.current = setTimeout(() => {
       setIsWakingUp(true);
     }, 4500);
@@ -88,12 +100,15 @@ export default function LoginPage() {
       if (wakeUpTimerRef.current) clearTimeout(wakeUpTimerRef.current);
       isSubmittingRef.current = false;
       setIsLoading(false);
+      setIsWakingUp(false);
+      setIsRetrying(false);
       navigate('/dashboard');
     } catch (err) {
       if (wakeUpTimerRef.current) clearTimeout(wakeUpTimerRef.current);
       isSubmittingRef.current = false;
       setIsLoading(false);
       setIsWakingUp(false);
+      setIsRetrying(false);
 
       const msg = err.userMessage || err.message || 'Invalid username or password.';
       setErrorMessage(msg);
@@ -123,12 +138,25 @@ export default function LoginPage() {
             />
           )}
 
-          {isWakingUp && (
+          {isLoading && (
             <div className="cold-start-banner" role="status">
               <div className="cold-start-spinner" />
               <div>
-                <strong>Backend waking up:</strong> The Render hosting container is spinning up from idle state.
-                This initial wake-up may take 25–40 seconds. Please hold on...
+                {isRetrying ? (
+                  <>
+                    <strong>Retrying connection:</strong> A temporary issue occurred while contacting
+                    the server. Retrying automatically while the backend wakes up...
+                  </>
+                ) : isWakingUp ? (
+                  <>
+                    <strong>Backend waking up:</strong> Connecting to server... Initial startup on
+                    Render&apos;s free tier may take up to 60 seconds. Please hold on...
+                  </>
+                ) : (
+                  <>
+                    Connecting to server... This may take a moment while the backend wakes up.
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -194,7 +222,13 @@ export default function LoginPage() {
               disabled={isLoading}
               className="login-submit-btn"
             >
-              {isLoading ? (isWakingUp ? 'Waking Server...' : 'Signing In...') : 'Sign In to Interop Engine'}
+              {isLoading
+                ? isRetrying
+                  ? 'Retrying...'
+                  : isWakingUp
+                    ? 'Waking Server...'
+                    : 'Signing In...'
+                : 'Sign In to Interop Engine'}
             </Button>
           </form>
 
