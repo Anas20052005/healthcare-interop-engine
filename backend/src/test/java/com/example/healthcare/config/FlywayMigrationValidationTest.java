@@ -13,64 +13,46 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlywayMigrationValidationTest {
 
-    @Test
-    @DisplayName("Verify V3 migration exists and adds correlation_id to audit_logs")
-    void testV3MigrationContent() throws Exception {
-        ClassPathResource resource = new ClassPathResource("db/migration/V3__add_correlation_id_and_align_schema.sql");
-        assertTrue(resource.exists(), "V3 migration file must exist on classpath");
+    private String readMigration(String fileName) throws Exception {
+        ClassPathResource resource = new ClassPathResource("db/migration/" + fileName);
+        assertTrue(resource.exists(), fileName + " must exist on classpath");
 
-        String sql;
         try (InputStream is = resource.getInputStream()) {
-            sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            String sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            assertNotNull(sql);
+            assertFalse(sql.isBlank(), fileName + " must not be blank");
+            return sql;
         }
+    }
 
-        assertNotNull(sql);
-        assertFalse(sql.isBlank());
+    private void assertNoUnsupportedTiDbConstructs(String sql, String label) {
+        String upper = sql.toUpperCase();
+        assertFalse(upper.contains("DROP PROCEDURE"), label + " must not contain DROP PROCEDURE");
+        assertFalse(upper.contains("CREATE PROCEDURE"), label + " must not contain CREATE PROCEDURE");
+        assertFalse(upper.contains("DELIMITER"), label + " must not contain DELIMITER");
+        assertFalse(upper.contains("PREPARE "), label + " must not contain dynamic SQL PREPARE");
+        assertFalse(upper.contains("EXECUTE "), label + " must not contain dynamic SQL EXECUTE");
+        assertFalse(upper.contains("DEALLOCATE"), label + " must not contain DEALLOCATE PREPARE");
+        assertFalse(upper.contains("CALL "), label + " must not contain stored procedure CALL statements");
+        assertFalse(upper.contains("DECLARE "), label + " must not contain procedural DECLARE statements");
+    }
 
-        // Verify audit_logs additions
-        assertTrue(sql.contains("audit_logs"), "Must alter audit_logs table");
-        assertTrue(sql.contains("correlation_id"), "Must add correlation_id column to audit_logs");
-        assertTrue(sql.contains("created_at"), "Must ensure created_at column on audit_logs");
-        assertTrue(sql.contains("idx_audit_logs_correlation_id"), "Must index correlation_id");
-
-        // Verify schema alignment with JPA entities
-        assertTrue(sql.contains("is_mock"), "Must align destinations.is_mock");
-        assertTrue(sql.contains("code"), "Must align hospitals.code");
-        assertTrue(sql.contains("enabled"), "Must align hospitals and users enabled flags");
-        assertTrue(sql.contains("value_quantity"), "Must align observations.value_quantity");
-        assertTrue(sql.contains("unit"), "Must align observations.unit");
-
-        // Verify clean procedure lifecycle
-        assertTrue(sql.contains("DELIMITER $$"), "Must use DELIMITER for MySQL procedures");
-        assertTrue(sql.contains("DELIMITER ;"), "Must reset DELIMITER");
-        assertTrue(sql.contains("DROP PROCEDURE IF EXISTS add_column_if_not_exists;"), "Must drop temporary procedures");
-        assertTrue(sql.contains("DROP PROCEDURE IF EXISTS rename_column_if_exists;"), "Must drop temporary procedures");
+    @Test
+    @DisplayName("Verify V1, V2, and V3 migrations exist on classpath")
+    void testAllMigrationsExist() {
+        assertTrue(new ClassPathResource("db/migration/V1__init_schema.sql").exists(),
+                "V1__init_schema.sql must exist");
+        assertTrue(new ClassPathResource("db/migration/V2__add_performance_indexes.sql").exists(),
+                "V2__add_performance_indexes.sql must exist");
+        assertTrue(new ClassPathResource("db/migration/V3__add_correlation_id_and_align_schema.sql").exists(),
+                "V3__add_correlation_id_and_align_schema.sql must exist");
     }
 
     @Test
     @DisplayName("Verify V2 migration is TiDB-compatible and preserves all 20 performance indexes")
     void testV2MigrationTiDbCompatibility() throws Exception {
-        ClassPathResource resource = new ClassPathResource("db/migration/V2__add_performance_indexes.sql");
-        assertTrue(resource.exists(), "V2 migration file must exist on classpath");
-
-        String sql;
-        try (InputStream is = resource.getInputStream()) {
-            sql = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-        }
-
-        assertNotNull(sql);
-        assertFalse(sql.isBlank());
-
-        String upper = sql.toUpperCase();
-        // Verify unsupported MySQL/TiDB constructs have been completely removed
-        assertFalse(upper.contains("DROP PROCEDURE"), "V2 must not contain DROP PROCEDURE");
-        assertFalse(upper.contains("CREATE PROCEDURE"), "V2 must not contain CREATE PROCEDURE");
-        assertFalse(upper.contains("DELIMITER"), "V2 must not contain DELIMITER");
-        assertFalse(upper.contains("PREPARE "), "V2 must not contain dynamic SQL PREPARE");
-        assertFalse(upper.contains("EXECUTE "), "V2 must not contain dynamic SQL EXECUTE");
-        assertFalse(upper.contains("DEALLOCATE"), "V2 must not contain DEALLOCATE PREPARE");
-        assertFalse(upper.contains("CALL "), "V2 must not contain stored procedure CALL statements");
-        assertFalse(upper.contains("DECLARE "), "V2 must not contain procedural DECLARE statements");
+        String sql = readMigration("V2__add_performance_indexes.sql");
+        assertNoUnsupportedTiDbConstructs(sql, "V2");
 
         // Verify all 20 intended performance indexes and their column definitions are preserved
         String[] expectedStatements = {
@@ -97,17 +79,56 @@ class FlywayMigrationValidationTest {
         };
 
         for (String statement : expectedStatements) {
-            assertTrue(sql.contains(statement), "Missing expected index statement: " + statement);
+            assertTrue(sql.contains(statement), "Missing expected V2 index statement: " + statement);
         }
     }
 
     @Test
-    @DisplayName("Verify V1 and V2 baseline migrations exist and are untouched")
-    void testV1AndV2Exist() {
-        ClassPathResource v1 = new ClassPathResource("db/migration/V1__init_schema.sql");
-        ClassPathResource v2 = new ClassPathResource("db/migration/V2__add_performance_indexes.sql");
+    @DisplayName("Verify V3 migration is TiDB-compatible and preserves all schema alignment operations")
+    void testV3MigrationTiDbCompatibility() throws Exception {
+        String sql = readMigration("V3__add_correlation_id_and_align_schema.sql");
+        assertNoUnsupportedTiDbConstructs(sql, "V3");
 
-        assertTrue(v1.exists(), "V1__init_schema.sql must exist");
-        assertTrue(v2.exists(), "V2__add_performance_indexes.sql must exist");
+        String upper = sql.toUpperCase();
+        assertFalse(upper.contains("DROP TABLE"), "V3 must not drop tables");
+        assertFalse(upper.contains("TRUNCATE "), "V3 must not truncate tables");
+        assertFalse(upper.contains("DELETE FROM"), "V3 must not delete application data");
+
+        String[] expectedStatements = {
+                // 1. audit_logs
+                "ALTER TABLE `audit_logs` ADD COLUMN IF NOT EXISTS `correlation_id` VARCHAR(100) NULL;",
+                "ALTER TABLE `audit_logs` ADD COLUMN IF NOT EXISTS `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP;",
+                "ALTER TABLE `audit_logs` MODIFY COLUMN IF EXISTS `details` TEXT NULL;",
+                "CREATE INDEX IF NOT EXISTS `idx_audit_logs_correlation_id` ON `audit_logs` (`correlation_id`);",
+                // 2. destinations
+                "ALTER TABLE `destinations` CHANGE COLUMN IF EXISTS `mock` `is_mock` BOOLEAN NOT NULL DEFAULT FALSE;",
+                "ALTER TABLE `destinations` ADD COLUMN IF NOT EXISTS `is_mock` BOOLEAN NOT NULL DEFAULT FALSE;",
+                "ALTER TABLE `destinations` MODIFY COLUMN IF EXISTS `auth_token` VARCHAR(1000) NULL;",
+                // 3. hospitals
+                "ALTER TABLE `hospitals` CHANGE COLUMN IF EXISTS `identifier` `code` VARCHAR(100) NOT NULL;",
+                "ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `code` VARCHAR(50) NOT NULL;",
+                "ALTER TABLE `hospitals` CHANGE COLUMN IF EXISTS `active` `enabled` BOOLEAN NOT NULL DEFAULT TRUE;",
+                "ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `enabled` BOOLEAN NOT NULL DEFAULT TRUE;",
+                "ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `email` VARCHAR(100) NULL;",
+                "ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `phone` VARCHAR(50) NULL;",
+                "ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `address` VARCHAR(255) NULL;",
+                "ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `updated_at` DATETIME NULL;",
+                // 4. observations
+                "ALTER TABLE `observations` CHANGE COLUMN IF EXISTS `value_numeric` `value_quantity` DOUBLE NULL;",
+                "ALTER TABLE `observations` ADD COLUMN IF NOT EXISTS `value_quantity` DOUBLE NULL;",
+                "ALTER TABLE `observations` CHANGE COLUMN IF EXISTS `units` `unit` VARCHAR(50) NULL;",
+                "ALTER TABLE `observations` ADD COLUMN IF NOT EXISTS `unit` VARCHAR(50) NULL;",
+                // 5. users
+                "ALTER TABLE `users` CHANGE COLUMN IF EXISTS `active` `enabled` BOOLEAN NOT NULL DEFAULT TRUE;",
+                "ALTER TABLE `users` ADD COLUMN IF NOT EXISTS `enabled` BOOLEAN NOT NULL DEFAULT TRUE;"
+        };
+
+        for (String statement : expectedStatements) {
+            assertTrue(sql.contains(statement), "Missing expected V3 statement: " + statement);
+        }
+
+        // Verify backfill UPDATE for audit_logs.created_at is preserved
+        assertTrue(sql.contains("UPDATE `audit_logs`"), "V3 must backfill audit_logs.created_at");
+        assertTrue(sql.contains("SET `created_at` = `timestamp`"), "V3 must set created_at from timestamp");
     }
 }

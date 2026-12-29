@@ -1,146 +1,40 @@
 -- V3__add_correlation_id_and_align_schema.sql
--- Safely add missing columns and align table schemas with JPA entities for MySQL 8.4
--- Idempotent column additions and renames using information_schema checks
+-- Safely add missing columns and align table schemas with JPA entities for TiDB Cloud Starter
+-- Uses TiDB-native conditional DDL (IF NOT EXISTS / IF EXISTS) for idempotent reruns without procedural SQL
 
-DROP PROCEDURE IF EXISTS add_column_if_not_exists;
-DROP PROCEDURE IF EXISTS rename_column_if_exists;
-DROP PROCEDURE IF EXISTS modify_column_if_exists;
-DROP PROCEDURE IF EXISTS create_index_if_not_exists;
+-- 1. audit_logs: add correlation_id, created_at, widen details to TEXT, and index correlation_id
+ALTER TABLE `audit_logs` ADD COLUMN IF NOT EXISTS `correlation_id` VARCHAR(100) NULL;
+ALTER TABLE `audit_logs` ADD COLUMN IF NOT EXISTS `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE `audit_logs` MODIFY COLUMN IF EXISTS `details` TEXT NULL;
+CREATE INDEX IF NOT EXISTS `idx_audit_logs_correlation_id` ON `audit_logs` (`correlation_id`);
 
-DELIMITER $$
+-- Backfill created_at from historical timestamp for rows inserted before created_at was added
+UPDATE `audit_logs`
+SET `created_at` = `timestamp`
+WHERE `timestamp` IS NOT NULL
+  AND (`created_at` IS NULL OR `created_at` > `timestamp`);
 
-CREATE PROCEDURE add_column_if_not_exists(
-    IN tbl_name VARCHAR(64),
-    IN col_name VARCHAR(64),
-    IN col_definition VARCHAR(255)
-)
-BEGIN
-    DECLARE col_count INT DEFAULT 0;
-    SELECT COUNT(1) INTO col_count
-    FROM information_schema.columns
-    WHERE table_schema = DATABASE()
-      AND table_name = tbl_name
-      AND column_name = col_name;
+-- 2. destinations: align mock -> is_mock (data-preserving rename with fallback add) and widen auth_token
+ALTER TABLE `destinations` CHANGE COLUMN IF EXISTS `mock` `is_mock` BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE `destinations` ADD COLUMN IF NOT EXISTS `is_mock` BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE `destinations` MODIFY COLUMN IF EXISTS `auth_token` VARCHAR(1000) NULL;
 
-    IF col_count = 0 THEN
-        SET @sql_stmt = CONCAT('ALTER TABLE `', tbl_name, '` ADD COLUMN `', col_name, '` ', col_definition);
-        PREPARE stmt FROM @sql_stmt;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-    END IF;
-END $$
+-- 3. hospitals: align identifier -> code (preserving V1 width of 100 and UNIQUE constraint), active -> enabled, and add missing fields
+ALTER TABLE `hospitals` CHANGE COLUMN IF EXISTS `identifier` `code` VARCHAR(100) NOT NULL;
+ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `code` VARCHAR(50) NOT NULL;
+ALTER TABLE `hospitals` CHANGE COLUMN IF EXISTS `active` `enabled` BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `enabled` BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `email` VARCHAR(100) NULL;
+ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `phone` VARCHAR(50) NULL;
+ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `address` VARCHAR(255) NULL;
+ALTER TABLE `hospitals` ADD COLUMN IF NOT EXISTS `updated_at` DATETIME NULL;
 
-CREATE PROCEDURE rename_column_if_exists(
-    IN tbl_name VARCHAR(64),
-    IN old_col_name VARCHAR(64),
-    IN new_col_name VARCHAR(64),
-    IN fallback_definition VARCHAR(255)
-)
-BEGIN
-    DECLARE old_count INT DEFAULT 0;
-    DECLARE new_count INT DEFAULT 0;
+-- 4. observations: align value_numeric -> value_quantity and units -> unit
+ALTER TABLE `observations` CHANGE COLUMN IF EXISTS `value_numeric` `value_quantity` DOUBLE NULL;
+ALTER TABLE `observations` ADD COLUMN IF NOT EXISTS `value_quantity` DOUBLE NULL;
+ALTER TABLE `observations` CHANGE COLUMN IF EXISTS `units` `unit` VARCHAR(50) NULL;
+ALTER TABLE `observations` ADD COLUMN IF NOT EXISTS `unit` VARCHAR(50) NULL;
 
-    SELECT COUNT(1) INTO old_count
-    FROM information_schema.columns
-    WHERE table_schema = DATABASE()
-      AND table_name = tbl_name
-      AND column_name = old_col_name;
-
-    SELECT COUNT(1) INTO new_count
-    FROM information_schema.columns
-    WHERE table_schema = DATABASE()
-      AND table_name = tbl_name
-      AND column_name = new_col_name;
-
-    -- If legacy column exists and new column does not, rename in-place to preserve all data
-    IF old_count > 0 AND new_count = 0 THEN
-        SET @sql_stmt = CONCAT('ALTER TABLE `', tbl_name, '` RENAME COLUMN `', old_col_name, '` TO `', new_col_name, '`');
-        PREPARE stmt FROM @sql_stmt;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-    -- If neither exists, add the new column using the fallback definition
-    ELSEIF old_count = 0 AND new_count = 0 THEN
-        SET @sql_stmt = CONCAT('ALTER TABLE `', tbl_name, '` ADD COLUMN `', new_col_name, '` ', fallback_definition);
-        PREPARE stmt FROM @sql_stmt;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-    END IF;
-END $$
-
-CREATE PROCEDURE modify_column_if_exists(
-    IN tbl_name VARCHAR(64),
-    IN col_name VARCHAR(64),
-    IN new_definition VARCHAR(255)
-)
-BEGIN
-    DECLARE col_count INT DEFAULT 0;
-    SELECT COUNT(1) INTO col_count
-    FROM information_schema.columns
-    WHERE table_schema = DATABASE()
-      AND table_name = tbl_name
-      AND column_name = col_name;
-
-    IF col_count > 0 THEN
-        SET @sql_stmt = CONCAT('ALTER TABLE `', tbl_name, '` MODIFY COLUMN `', col_name, '` ', new_definition);
-        PREPARE stmt FROM @sql_stmt;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-    END IF;
-END $$
-
-CREATE PROCEDURE create_index_if_not_exists(
-    IN tbl_name VARCHAR(64),
-    IN idx_name VARCHAR(64),
-    IN idx_cols VARCHAR(255)
-)
-BEGIN
-    DECLARE idx_count INT DEFAULT 0;
-    SELECT COUNT(1) INTO idx_count
-    FROM information_schema.statistics
-    WHERE table_schema = DATABASE()
-      AND table_name = tbl_name
-      AND index_name = idx_name;
-
-    IF idx_count = 0 THEN
-        SET @sql_stmt = CONCAT('CREATE INDEX `', idx_name, '` ON `', tbl_name, '` (', idx_cols, ')');
-        PREPARE stmt FROM @sql_stmt;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-    END IF;
-END $$
-
-DELIMITER ;
-
--- 1. audit_logs: add correlation_id, created_at, expand details column, and add correlation_id index
-CALL add_column_if_not_exists('audit_logs', 'correlation_id', 'VARCHAR(100) NULL');
-CALL add_column_if_not_exists('audit_logs', 'created_at', 'DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP');
-CALL modify_column_if_exists('audit_logs', 'details', 'TEXT NULL');
-CALL create_index_if_not_exists('audit_logs', 'idx_audit_logs_correlation_id', 'correlation_id');
-
--- Backfill created_at from historical timestamp if created_at was just added
-UPDATE audit_logs SET created_at = timestamp WHERE timestamp IS NOT NULL AND (created_at IS NULL OR created_at > timestamp);
-
--- 2. destinations: ensure is_mock exists (rename from mock if present) and expand auth_token
-CALL rename_column_if_exists('destinations', 'mock', 'is_mock', 'BOOLEAN NOT NULL DEFAULT FALSE');
-CALL modify_column_if_exists('destinations', 'auth_token', 'VARCHAR(1000) NULL');
-
--- 3. hospitals: align code (from identifier), enabled (from active), and add missing fields
-CALL rename_column_if_exists('hospitals', 'identifier', 'code', 'VARCHAR(50) NOT NULL');
-CALL rename_column_if_exists('hospitals', 'active', 'enabled', 'BOOLEAN NOT NULL DEFAULT TRUE');
-CALL add_column_if_not_exists('hospitals', 'email', 'VARCHAR(100) NULL');
-CALL add_column_if_not_exists('hospitals', 'phone', 'VARCHAR(50) NULL');
-CALL add_column_if_not_exists('hospitals', 'address', 'VARCHAR(255) NULL');
-CALL add_column_if_not_exists('hospitals', 'updated_at', 'DATETIME NULL');
-
--- 4. observations: align value_quantity (from value_numeric) and unit (from units)
-CALL rename_column_if_exists('observations', 'value_numeric', 'value_quantity', 'DOUBLE NULL');
-CALL rename_column_if_exists('observations', 'units', 'unit', 'VARCHAR(50) NULL');
-
--- 5. users: align enabled (from active)
-CALL rename_column_if_exists('users', 'active', 'enabled', 'BOOLEAN NOT NULL DEFAULT TRUE');
-
--- Clean up temporary helper procedures
-DROP PROCEDURE IF EXISTS add_column_if_not_exists;
-DROP PROCEDURE IF EXISTS rename_column_if_exists;
-DROP PROCEDURE IF EXISTS modify_column_if_exists;
-DROP PROCEDURE IF EXISTS create_index_if_not_exists;
+-- 5. users: align active -> enabled
+ALTER TABLE `users` CHANGE COLUMN IF EXISTS `active` `enabled` BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE `users` ADD COLUMN IF NOT EXISTS `enabled` BOOLEAN NOT NULL DEFAULT TRUE;
